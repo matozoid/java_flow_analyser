@@ -10,7 +10,7 @@
 
     <properties>
         <maven.compiler.release>21</maven.compiler.release>
-        <javaparser.version>3.28.1</javaparser.version>
+        <javaparser.version>3.29.0</javaparser.version>
     </properties>
     <dependencies>
         <dependency>
