@@ -100,7 +100,7 @@ public class Flow {
         return this;
     }
 
-    enum Type {
+    public enum Type {
         /**
          * A simple step: this flow always goes to the next.
          */
@@ -137,72 +137,5 @@ public class Flow {
          * This flow runs the update part of the classic for statement.
          */
         FOR_UPDATE
-    }
-
-    /**
-     * A placeholder for when we don't know exactly where something is
-     * going to flow yet, but we need a pointer to it anyway.
-     * <p>
-     * (Terrible use of OOP here to avoid ugly code elsewhere)
-     */
-    static class ForwardDeclaredFlow extends Flow {
-        private Flow indirection;
-
-        public ForwardDeclaredFlow() {
-            super(null, Type.STEP, null);
-        }
-
-        @Override
-        public Node getNode() {
-            return indirection.getNode();
-        }
-
-        @Override
-        public Flow getMayBranchTo() {
-            return indirection.getMayBranchTo();
-        }
-
-        @Override
-        public Flow getNext() {
-            return indirection.getNext();
-        }
-
-        @Override
-        public Type getType() {
-            return indirection.getType();
-        }
-
-        @Override
-        public Flow setNext(Flow next) {
-            indirection.setNext(next);
-            return indirection;
-        }
-
-        @Override
-        public Flow setMayBranchTo(Flow mayBranchTo) {
-            indirection.setMayBranchTo(mayBranchTo);
-            return indirection;
-        }
-
-        @Override
-        public Flow setType(Type type) {
-            indirection.setType(type);
-            return indirection;
-        }
-
-        @Override
-        public List<String> getErrors() {
-            return indirection.getErrors();
-        }
-
-        public Flow directTo(Flow flow) {
-            indirection = flow;
-            return flow;
-        }
-
-        public Flow getIndirection() {
-            return indirection;
-        }
-
     }
 }

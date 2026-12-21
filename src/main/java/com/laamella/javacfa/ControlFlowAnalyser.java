@@ -8,6 +8,7 @@ import com.github.javaparser.ast.expr.SimpleName;
 import com.github.javaparser.ast.nodeTypes.NodeWithStatements;
 import com.github.javaparser.ast.stmt.*;
 import com.github.javaparser.ast.type.Type;
+import com.github.javaparser.ast.type.UnionType;
 import com.github.javaparser.resolution.types.ResolvedType;
 import io.vavr.Tuple;
 import io.vavr.Tuple2;
@@ -16,7 +17,8 @@ import io.vavr.collection.List;
 import io.vavr.collection.Map;
 import io.vavr.control.Option;
 
-import static com.laamella.javacfa.Flow.ForwardDeclaredFlow;
+import java.util.function.UnaryOperator;
+
 import static com.laamella.javacfa.Flow.Type.*;
 
 public class ControlFlowAnalyser {
@@ -46,32 +48,26 @@ public class ControlFlowAnalyser {
             return null;
         }
         startNode.setNext(flow);
-        removeIndirections(startNode);
         return startNode;
     }
 
     /**
-     * The analyser uses forward declared flow nodes so that a flow can
-     * refer to following flows without analysing them already.
-     * <p>
-     * The forward declared flows are set to an actual flow with an indirection
-     * trick. The problem is that the graph now has the same flow as two or
-     * more object instances in the tree, which will give trouble when comparing
-     * flows.
-     * <p>
-     * Here we replace all indirections before returning the flow graph to the user.
+     * Registers the target for "continue label" for all labels that are directly on this loop.
      */
-    private void removeIndirections(Flow startNode) {
-        new Visitor(startNode).visit(flow -> {
-            while (flow.getNext() instanceof ForwardDeclaredFlow) {
-                flow.setNext(((ForwardDeclaredFlow) flow.getNext()).getIndirection());
-            }
-            while (flow.getMayBranchTo() instanceof ForwardDeclaredFlow) {
-                flow.setMayBranchTo(((ForwardDeclaredFlow) flow.getMayBranchTo()).getIndirection());
-            }
-        });
+    private Map<String, Flow> addLabelsOf(Node loop, Map<String, Flow> continueLabels, Flow continueFlow) {
+        Node parent = loop.getParentNode().orElse(null);
+        while (parent instanceof LabeledStmt) {
+            continueLabels = continueLabels.put(((LabeledStmt) parent).getLabel().asString(), continueFlow);
+            parent = parent.getParentNode().orElse(null);
+        }
+        return continueLabels;
     }
 
+    /**
+     * @param catchClausesByCatchType the flows that handle exceptions, innermost first.
+     *                                An entry without a type handles every exception:
+     *                                it is a finally block that runs before the exception leaves the method.
+     */
     private Flow analyse(
             Node node,
             Flow back,
@@ -80,7 +76,7 @@ public class ControlFlowAnalyser {
             Flow breakTo,
             Map<String, Flow> breakLabels,
             Flow returnFlow,
-            List<Tuple2<Type, Flow>> catchClausesByCatchType) {
+            List<Tuple2<Option<Type>, Flow>> catchClausesByCatchType) {
         if (node instanceof MethodDeclaration) {
             return ((MethodDeclaration) node).getBody()
                     .map(body -> analyse(body, back, continueLabels, next, next, breakLabels, returnFlow, catchClausesByCatchType))
@@ -123,7 +119,7 @@ public class ControlFlowAnalyser {
             Flow updateFlow = List.ofAll(forStmt.getUpdate())
                     .foldRight(forConditionFlow, (currentUpdater, nextFlow) -> new Flow(currentUpdater, FOR_UPDATE, nextFlow));
             forConditionFlow
-                    .setMayBranchTo(analyse(forStmt.getBody(), updateFlow, continueLabels, updateFlow, next, breakLabels, returnFlow, catchClausesByCatchType))
+                    .setMayBranchTo(analyse(forStmt.getBody(), updateFlow, addLabelsOf(node, continueLabels, updateFlow), updateFlow, next, breakLabels, returnFlow, catchClausesByCatchType))
                     .setCondition(forStmt.getCompare().orElse(null));
             return List.ofAll(forStmt.getInitialization())
                     .foldRight(forConditionFlow, (currentInitializer, nextFlow) -> new Flow(currentInitializer, FOR_INITIALIZATION, nextFlow));
@@ -131,17 +127,17 @@ public class ControlFlowAnalyser {
             ForEachStmt forEachStmt = (ForEachStmt) node;
             Flow forEachFlow = new Flow(node, CHOICE, next);
             return forEachFlow
-                    .setMayBranchTo(analyse(forEachStmt.getBody(), forEachFlow, continueLabels, forEachFlow, next, breakLabels, returnFlow, catchClausesByCatchType));
+                    .setMayBranchTo(analyse(forEachStmt.getBody(), forEachFlow, addLabelsOf(node, continueLabels, forEachFlow), forEachFlow, next, breakLabels, returnFlow, catchClausesByCatchType));
         } else if (node instanceof WhileStmt) {
             WhileStmt whileStmt = (WhileStmt) node;
             Flow whileFlow = new Flow(node, CHOICE, next);
             return whileFlow
-                    .setMayBranchTo(analyse(whileStmt.getBody(), whileFlow, continueLabels, whileFlow, next, breakLabels, returnFlow, catchClausesByCatchType))
+                    .setMayBranchTo(analyse(whileStmt.getBody(), whileFlow, addLabelsOf(node, continueLabels, whileFlow), whileFlow, next, breakLabels, returnFlow, catchClausesByCatchType))
                     .setCondition(whileStmt.getCondition());
         } else if (node instanceof DoStmt) {
             DoStmt doStmt = (DoStmt) node;
             Flow conditionFlow = new Flow(node, CHOICE, next);
-            Flow bodyFlow = analyse(doStmt.getBody(), back, continueLabels, conditionFlow, next, breakLabels, returnFlow, catchClausesByCatchType);
+            Flow bodyFlow = analyse(doStmt.getBody(), conditionFlow, addLabelsOf(node, continueLabels, conditionFlow), conditionFlow, next, breakLabels, returnFlow, catchClausesByCatchType);
             conditionFlow
                     .setMayBranchTo(bodyFlow)
                     .setCondition(doStmt.getCondition());
@@ -149,16 +145,18 @@ public class ControlFlowAnalyser {
         } else if (node instanceof LabeledStmt) {
             LabeledStmt labeledStmt = (LabeledStmt) node;
             String label = labeledStmt.getLabel().asString();
-            ForwardDeclaredFlow labeledFlow = new ForwardDeclaredFlow();
-            Flow directFlow = analyse(labeledStmt.getStatement(), back, continueLabels.put(label, labeledFlow), next, breakTo, breakLabels.put(label, next), returnFlow, catchClausesByCatchType);
-            return labeledFlow.directTo(directFlow);
+            // Only loops can be continued, so they register the label for "continue" themselves.
+            return analyse(labeledStmt.getStatement(), back, continueLabels, next, breakTo, breakLabels.put(label, next), returnFlow, catchClausesByCatchType);
+        } else if (node instanceof SynchronizedStmt) {
+            return new Flow(node, STEP, analyse(((SynchronizedStmt) node).getBody(), back, continueLabels, next, breakTo, breakLabels, returnFlow, catchClausesByCatchType));
         } else if (node instanceof TryStmt) {
             return analyseTryStmt((TryStmt) node, back, continueLabels, next, breakTo, breakLabels, returnFlow, catchClausesByCatchType);
         } else if (node instanceof ThrowStmt) {
             try {
                 ResolvedType thrownType = ((ThrowStmt) node).getExpression().calculateResolvedType();
                 Flow correspondingCatch = catchClausesByCatchType
-                        .find(tuple -> thrownType.isAssignableBy(tuple._1.resolve())).map(tuple -> tuple._2)
+                        .find(tuple -> tuple._1.map(type -> type.resolve().isAssignableBy(thrownType)).getOrElse(true))
+                        .map(tuple -> tuple._2)
                         .getOrElse((Flow) null);
                 return new Flow(node, THROW, correspondingCatch);
             } catch (IllegalStateException e) {
@@ -174,35 +172,43 @@ public class ControlFlowAnalyser {
         return next;
     }
 
-    private Flow analyseTryStmt(TryStmt tryStmt, Flow back, Map<String, Flow> continueLabels, Flow next, Flow breakTo, Map<String, Flow> breakLabels, Flow returnFlow, List<Tuple2<Type, Flow>> catchClausesByCatchType) {
-        // We have to redirect all the flows escaping this block through the finally block.
-        Flow finallyFlow = tryStmt.getFinallyBlock()
-                .map(fb -> analyse(fb, back, continueLabels, next, breakTo, breakLabels, returnFlow, catchClausesByCatchType))
-                .orElse(next);
-        Flow finallyFlowForContinue = tryStmt.getFinallyBlock()
-                .map(fb -> analyse(fb, back, continueLabels, back, breakTo, breakLabels, returnFlow, catchClausesByCatchType))
-                .orElse(next);
-        Flow finallyFlowForBreakTo = tryStmt.getFinallyBlock()
-                .map(fb -> analyse(fb, back, continueLabels, breakTo, breakTo, breakLabels, returnFlow, catchClausesByCatchType))
-                .orElse(next);
-        Flow finallyFlowForReturn = tryStmt.getFinallyBlock()
-                .map(fb -> analyse(fb, back, continueLabels, returnFlow, breakTo, breakLabels, returnFlow, catchClausesByCatchType))
-                .orElse(next);
-        Map<String, Flow> finallyFlowForContinueLabels = continueLabels.map((label, labeledContinueFlow) -> Tuple.of(label,
-                tryStmt.getFinallyBlock().map(fb -> analyse(fb, back, continueLabels, labeledContinueFlow, breakTo, breakLabels, returnFlow, catchClausesByCatchType))
-                        .orElse(labeledContinueFlow)));
-        Map<String, Flow> finallyFlowForBreakLabels = breakLabels.map((label, labeledBreakFlow) -> Tuple.of(label,
-                tryStmt.getFinallyBlock().map(fb -> analyse(fb, back, continueLabels, labeledBreakFlow, breakTo, breakLabels, returnFlow, catchClausesByCatchType))
-                        .orElse(labeledBreakFlow)));
-        List<Tuple2<Type, Flow>> newCatchClausesByCatchType = tryStmt.getCatchClauses().stream()
-                .map(cc -> Tuple.of(cc.getParameter().getType(),
-                        analyse(cc.getBody(), back, finallyFlowForContinueLabels, finallyFlowForContinue, finallyFlowForBreakTo, finallyFlowForBreakLabels, finallyFlowForReturn, catchClausesByCatchType)))
-                .collect(List.collector())
-                .appendAll(catchClausesByCatchType);
+    private Flow analyseTryStmt(TryStmt tryStmt, Flow back, Map<String, Flow> continueLabels, Flow next, Flow breakTo, Map<String, Flow> breakLabels, Flow returnFlow, List<Tuple2<Option<Type>, Flow>> catchClausesByCatchType) {
+        // Every flow escaping this statement has to pass through its own copy of the finally block,
+        // since each copy continues to a different place.
+        UnaryOperator<Flow> throughFinally = target -> tryStmt.getFinallyBlock()
+                .map(fb -> analyse(fb, back, continueLabels, target, breakTo, breakLabels, returnFlow, catchClausesByCatchType))
+                .orElse(target);
+        Flow finallyFlow = throughFinally.apply(next);
+        Flow finallyFlowForContinue = throughFinally.apply(back);
+        Flow finallyFlowForBreakTo = throughFinally.apply(breakTo);
+        Flow finallyFlowForReturn = throughFinally.apply(returnFlow);
+        Map<String, Flow> finallyFlowForContinueLabels = continueLabels.mapValues(throughFinally);
+        Map<String, Flow> finallyFlowForBreakLabels = breakLabels.mapValues(throughFinally);
+
+        // Exceptions that are not caught here:
+        List<Tuple2<Option<Type>, Flow>> escapingExceptions = catchClausesByCatchType.map(cc -> cc.map2(throughFinally));
+        if (tryStmt.getFinallyBlock().isPresent() && !catchClausesByCatchType.exists(cc -> cc._1.isEmpty())) {
+            escapingExceptions = escapingExceptions.append(Tuple.of(Option.none(), throughFinally.apply(null)));
+        }
+
+        List<Tuple2<Option<Type>, Flow>> newCatchClausesByCatchType = escapingExceptions;
+        for (CatchClause cc : List.ofAll(tryStmt.getCatchClauses()).reverse()) {
+            Flow catchFlow = analyse(cc.getBody(), finallyFlowForContinue, finallyFlowForContinueLabels, finallyFlow, finallyFlowForBreakTo, finallyFlowForBreakLabels, finallyFlowForReturn, escapingExceptions);
+            newCatchClausesByCatchType = newCatchClausesByCatchType.prependAll(
+                    caughtTypes(cc).map(type -> Tuple.of(Option.of(type), catchFlow)));
+        }
         return analyse(tryStmt.getTryBlock(), finallyFlowForContinue, finallyFlowForContinueLabels, finallyFlow, finallyFlowForBreakTo, finallyFlowForBreakLabels, finallyFlowForReturn, newCatchClausesByCatchType);
     }
 
-    private Flow analyseSwitchStmt(SwitchStmt switchStmt, Flow back, Map<String, Flow> continueLabels, Flow next, Map<String, Flow> breakLabels, Flow returnFlow, List<Tuple2<Type, Flow>> catchClausesByCatchType) {
+    private List<Type> caughtTypes(CatchClause catchClause) {
+        Type type = catchClause.getParameter().getType();
+        if (type instanceof UnionType) {
+            return List.<Type>ofAll(((UnionType) type).getElements());
+        }
+        return List.of(type);
+    }
+
+    private Flow analyseSwitchStmt(SwitchStmt switchStmt, Flow back, Map<String, Flow> continueLabels, Flow next, Map<String, Flow> breakLabels, Flow returnFlow, List<Tuple2<Option<Type>, Flow>> catchClausesByCatchType) {
         List<SwitchEntry> entries = List.ofAll(switchStmt.getEntries());
 
         // Figure out the mapping of entries to statement flows:
@@ -216,15 +222,20 @@ public class ControlFlowAnalyser {
                     return Tuple.of(bodyFlow, nextEntry._2.put(currentEntry, bodyFlow));
                 })._2;
 
+        // The default case is taken when no other case matches, no matter where it is positioned.
+        Flow noMatchFlow = entries.find(entry -> entry.getLabels().isEmpty())
+                .flatMap(entryToFirstStatementFlow::get)
+                .getOrElse(next);
+
         // Create CHOICE nodes pointing to the statement flows and tie them together:
-        return entries.foldRight(next, (currentEntry, nextEntry) -> {
+        return entries.foldRight(noMatchFlow, (currentEntry, nextEntry) -> {
             Flow bodyFlow = entryToFirstStatementFlow.get(currentEntry).getOrElseThrow(RuntimeException::new);
             if (currentEntry.getType() != SwitchEntry.Type.STATEMENT_GROUP) {
                 bodyFlow.addError("Only classic switch is supported right now.");
             }
             if (currentEntry.getLabels().isEmpty()) {
-                // The default case is not a choice. When all choices have been evaluated, default is mandatory.
-                return bodyFlow;
+                // The default case is not a choice. It is where the last choice goes when it doesn't match.
+                return nextEntry;
             }
 
             return new Flow(currentEntry, CHOICE, nextEntry)
